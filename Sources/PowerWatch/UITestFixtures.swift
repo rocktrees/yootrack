@@ -40,7 +40,7 @@ import PowerWatchCore
         ]
         model.providers = [
             ProviderStatus(id: "cursor", name: "Cursor", plan: "Pro", source: "Fixture", windows: [QuotaWindow(id: "inhouse", label: "In-house", used: 64, limit: 100, unit: "%", resetAt: now.addingTimeInterval(3600)), QuotaWindow(id: "thirdparty", label: "3rd party", used: 100, limit: 100, unit: "%", resetAt: now.addingTimeInterval(3600))], tokens: [], monthCostUSD: nil, budgetUSD: nil, updatedAt: now, error: nil),
-            ProviderStatus(id: "anthropic", name: "Anthropic", plan: nil, source: "Fixture", windows: [QuotaWindow(id: "five_hour", label: "5-hour session", used: 25, limit: 100, unit: "%", resetAt: now.addingTimeInterval(7200))], tokens: [], monthCostUSD: nil, budgetUSD: nil, updatedAt: now, error: nil),
+            ProviderStatus(id: "anthropic", name: "Claude", plan: nil, source: "Fixture", windows: [QuotaWindow(id: "five_hour", label: "5-hour session", used: 25, limit: 100, unit: "%", resetAt: now.addingTimeInterval(7200))], tokens: [], monthCostUSD: nil, budgetUSD: nil, updatedAt: now, error: nil),
             ProviderStatus(id: "openai", name: "OpenAI", plan: nil, source: "Fixture", windows: [QuotaWindow(id: "five_hour", label: "5-hour session", used: 63, limit: 100, unit: "%", resetAt: now.addingTimeInterval(3600)), QuotaWindow(id: "seven_day", label: "7-day", used: 10, limit: 100, unit: "%", resetAt: now.addingTimeInterval(86400))], tokens: [], monthCostUSD: nil, budgetUSD: nil, updatedAt: now, error: nil)
         ]
         return model

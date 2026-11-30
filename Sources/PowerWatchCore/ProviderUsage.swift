@@ -62,6 +62,7 @@ public struct ProviderStatus: Identifiable, Equatable, Sendable {
     public var budgetUSD: Double?
     public var updatedAt: Date
     public var error: String?
+    public var hasSavedCredential = false
     /// Tightest remaining window, so a one-line summary shows the limit that will run out first.
     public var headline: QuotaWindow? { windows.min { ($0.percentRemaining ?? 101) < ($1.percentRemaining ?? 101) } }
     /// Rate windows for the menu. Spend caps and monthly budgets stay in the detail view.
@@ -123,10 +124,12 @@ public struct ProviderEnvironment: Sendable {
     public var read: @Sendable (URL) -> Data?
     public var fetch: @Sendable (URLRequest) async -> Result<Data, ProviderFetchError>
     public var files: @Sendable (URL) -> [ProviderLogFile]
+    public var antigravityUsage: @Sendable (URL) async -> Result<Data, ProviderFetchError>
     /// Password for Cursor Safe Storage. The Bool is true when a prompt is allowed.
     public var cursorPassword: @Sendable (Bool) -> CursorKeychainResult
-    public init(now: @escaping @Sendable () -> Date, home: URL, secret: @escaping @Sendable (String) -> String?, read: @escaping @Sendable (URL) -> Data?, fetch: @escaping @Sendable (URLRequest) async -> Result<Data, ProviderFetchError>, files: @escaping @Sendable (URL) -> [ProviderLogFile], cursorPassword: @escaping @Sendable (Bool) -> CursorKeychainResult = { _ in .unavailable }) {
+    public init(now: @escaping @Sendable () -> Date, home: URL, secret: @escaping @Sendable (String) -> String?, read: @escaping @Sendable (URL) -> Data?, fetch: @escaping @Sendable (URLRequest) async -> Result<Data, ProviderFetchError>, files: @escaping @Sendable (URL) -> [ProviderLogFile], cursorPassword: @escaping @Sendable (Bool) -> CursorKeychainResult = { _ in .unavailable }, antigravityUsage: @escaping @Sendable (URL) async -> Result<Data, ProviderFetchError> = { _ in .failure(ProviderFetchError(status: 0, message: "Open Antigravity and sign in to see its quota here.")) }) {
         self.now = now; self.home = home; self.secret = secret; self.read = read; self.fetch = fetch; self.files = files; self.cursorPassword = cursorPassword
+        self.antigravityUsage = antigravityUsage
     }
     public static let live = ProviderEnvironment(
         now: { Date() },
@@ -145,7 +148,8 @@ public struct ProviderEnvironment: Sendable {
             } catch { return .failure(ProviderFetchError(status: -1, message: "Could not reach the provider.")) }
         },
         files: { ProviderUsageService.logs(under: $0) },
-        cursorPassword: { CursorAuth.safeStoragePassword(interactive: $0) }
+        cursorPassword: { CursorAuth.safeStoragePassword(interactive: $0) },
+        antigravityUsage: { await AntigravityUsage.load(home: $0) }
     )
 }
 
@@ -354,16 +358,41 @@ public enum ProviderUsageParser {
         return (root["plan_type"] as? String, windows)
     }
 
-    public static func anthropicUsage(_ data: Data) -> [QuotaWindow] {
+    public static func anthropicUsage(_ data: Data, web: Bool = false) -> [QuotaWindow] {
         guard let root = jsonObject(data) else { return [] }
         let payload = dictionary(root["usage"]) ?? root
         let labels = ["five_hour": "5-hour session", "seven_day": "7-day", "seven_day_opus": "7-day Opus", "seven_day_sonnet": "7-day Sonnet"]
         let order = ["five_hour", "seven_day", "seven_day_sonnet", "seven_day_opus"]
         let windows = payload.compactMap { key, value -> QuotaWindow? in
-            guard let item = value as? [String: Any], let raw = number(item["utilization"]) else { return nil }
-            return QuotaWindow(id: key, label: labels[key] ?? key.replacingOccurrences(of: "_", with: " "), used: raw <= 1 ? raw * 100 : raw, limit: 100, unit: "%", resetAt: dateValue(item["resets_at"]))
+            guard let item = value as? [String: Any], let raw = number(item["utilization"]),
+                  raw.isFinite, (0...100).contains(raw) else { return nil }
+            let used = !web && raw <= 1 ? raw * 100 : raw
+            return QuotaWindow(id: key, label: labels[key] ?? key.replacingOccurrences(of: "_", with: " "), used: used, limit: 100, unit: "%", resetAt: dateValue(item["resets_at"]))
         }
         return windows.sorted { (order.firstIndex(of: $0.id) ?? 99) < (order.firstIndex(of: $1.id) ?? 99) }
+    }
+
+    static func antigravityQuota(_ data: Data) -> [QuotaWindow] {
+        guard let response = dictionary(jsonObject(data)?["response"]),
+              let groups = response["groups"] as? [[String: Any]] else { return [] }
+        var seen = Set<String>()
+        return groups.flatMap { group -> [QuotaWindow] in
+            guard let name = group["displayName"] as? String, !name.isEmpty,
+                  let buckets = group["buckets"] as? [[String: Any]] else { return [] }
+            let groupName = ["Gemini Models": "Gemini", "Claude and GPT models": "Claude / GPT"][name] ?? name
+            return buckets.compactMap { bucket -> QuotaWindow? in
+                guard let id = bucket["bucketId"] as? String, !id.isEmpty,
+                      let remaining = number(bucket["remainingFraction"]), (0...1).contains(remaining),
+                      seen.insert(id).inserted else { return nil }
+                let label: String
+                switch bucket["window"] as? String {
+                case "5h": label = "5-hour"
+                case "weekly": label = "Weekly"
+                default: label = (bucket["displayName"] as? String) ?? "Quota"
+                }
+                return QuotaWindow(id: id, label: "\(groupName) · \(label)", used: (1 - remaining) * 100, limit: 100, unit: "%", resetAt: dateValue(bucket["resetTime"]))
+            }
+        }
     }
 
     public static func summedCost(_ data: Data) -> Double? {
@@ -380,6 +409,20 @@ public enum ProviderUsageParser {
         }
         visit(root)
         return found ? total : nil
+    }
+
+    static func anthropicCostUSD(_ data: Data) -> Double? {
+        guard let response = jsonObject(data), response["has_more"] as? Bool != true,
+              let days = response["data"] as? [[String: Any]] else { return nil }
+        var cents = 0.0
+        for day in days {
+            guard let rows = day["results"] as? [[String: Any]] else { return nil }
+            for row in rows {
+                guard let amount = number(row["amount"]), amount.isFinite else { return nil }
+                cents += amount
+            }
+        }
+        return cents.isFinite ? cents / 100 : nil
     }
 
     static func ingest(jsonl: String, now: Date, fallbackDate: Date, calendar: Calendar = .current) -> (today: UsageTotals, month: UsageTotals, rates: [QuotaWindow]) {
@@ -473,12 +516,26 @@ public enum ProviderUsageParser {
 }
 
 public enum ProviderUsageService {
-    public static func collect(settings: ProviderSettings, environment: ProviderEnvironment = .live, cursorInteractive: Bool = false) async -> [ProviderStatus] {
+    public static func collect(settings: ProviderSettings, environment: ProviderEnvironment = .live, cursorInteractive: Bool = false, claudeWeb: @Sendable () async -> Result<Data, ProviderFetchError>? = { nil }) async -> [ProviderStatus] {
         async let cursor = cursor(settings, environment, interactive: cursorInteractive)
-        async let anthropic = anthropic(settings, environment)
+        async let anthropic = anthropic(settings, environment, webUsage: claudeWeb)
         async let openai = openai(settings, environment)
+        async let antigravity = antigravity(environment)
         let manuals = settings.manual.map { manual($0, now: environment.now()) }
-        return await [cursor, anthropic, openai] + manuals
+        return await [cursor, anthropic, openai, antigravity] + manuals
+    }
+
+    static func antigravity(_ environment: ProviderEnvironment) async -> ProviderStatus {
+        var status = base("antigravity", "Gemini (Antigravity)", source: "Antigravity app", budget: ProviderSettings(), now: environment.now())
+        switch await environment.antigravityUsage(environment.home) {
+        case .success(let data):
+            status.windows = ProviderUsageParser.antigravityQuota(data)
+            if status.windows.isEmpty { status.error = "Antigravity returned no quota windows. Check your plan in Antigravity." }
+        case .failure(let error):
+            status.source = error.status == 0 ? "Unavailable" : "Antigravity app"
+            status.error = error.message
+        }
+        return status
     }
 
     public static func manual(_ allowance: ManualAllowance, now: Date) -> ProviderStatus {
@@ -535,24 +592,52 @@ public enum ProviderUsageService {
         return status
     }
 
-    static func anthropic(_ settings: ProviderSettings, _ environment: ProviderEnvironment) async -> ProviderStatus {
+    static func anthropic(_ settings: ProviderSettings, _ environment: ProviderEnvironment, webUsage: @Sendable () async -> Result<Data, ProviderFetchError>?) async -> ProviderStatus {
         let now = environment.now()
         let login = claudeToken(environment.read(environment.home.appendingPathComponent(".claude/.credentials.json")))
         let saved = cleaned(environment.secret("anthropic"))
         let billing = claudeBilling(environment)
-        let source = login != nil || billing != nil ? "Claude login" : (saved == nil ? "Not connected" : (saved!.hasPrefix("sk-ant-") ? "API key" : "Saved token"))
-        var status = base("anthropic", "Anthropic", source: source, budget: settings, now: now)
-        status.plan = billing
+        var status = base("anthropic", "Claude", source: "Not connected", budget: settings, now: now)
+        status.hasSavedCredential = saved != nil
         let local = logs(environment, ".claude/projects", now: now)
         status.tokens = summaries(local)
         status.windows = local.rates
+        var webError: String?
+        if let result = await webUsage() {
+            switch result {
+            case .success(let data):
+                let windows = ProviderUsageParser.anthropicUsage(data, web: true)
+                if !windows.isEmpty {
+                    status.source = "Claude web"
+                    status.windows = windows
+                    if let saved, saved.hasPrefix("sk-ant-admin") {
+                        _ = await applyClaude(&status, token: saved, now: now, environment: environment)
+                        attachBudget(&status, settings, now: now)
+                    }
+                    return status
+                }
+                webError = "This Claude account didn’t report any subscription limits."
+            case .failure(let error): webError = error.message
+            }
+        }
         var reported = false
-        if let login { reported = await applyClaude(&status, token: login, now: now, environment: environment) }
-        if !reported, let saved, saved != login { reported = await applyClaude(&status, token: saved, now: now, environment: environment) || reported }
-        if !reported && login == nil && saved == nil {
-            if billing != nil { status.error = "Claude is signed in, but its usage token could not be read." }
-            else if status.tokens.isEmpty && status.windows.isEmpty { status.error = "Sign in to Claude Code on this Mac." }
-            else { status.source = "Local logs" }
+        if let login {
+            status.source = "Claude login"
+            status.plan = billing
+            reported = await applyClaude(&status, token: login, now: now, environment: environment)
+        }
+        if !reported, let saved, saved != login {
+            status.source = saved.hasPrefix("sk-ant-") && !saved.hasPrefix("sk-ant-oat") ? "API key" : "Saved token"
+            status.plan = nil
+            status.error = nil
+            reported = await applyClaude(&status, token: saved, now: now, environment: environment)
+        }
+        if !reported {
+            if login == nil && saved == nil && (!status.tokens.isEmpty || !status.windows.isEmpty) { status.source = "Local logs" }
+            status.error = webError ?? status.error
+            if status.error == nil && status.source == "Not connected" {
+                status.error = "Connect your Claude account to see subscription usage."
+            }
         }
         attachBudget(&status, settings, now: now)
         return status
@@ -618,25 +703,26 @@ public enum ProviderUsageService {
     private static func applyClaude(_ status: inout ProviderStatus, token: String, now: Date, environment: ProviderEnvironment) async -> Bool {
         if token.hasPrefix("sk-ant-admin") {
             var components = URLComponents(string: "https://api.anthropic.com/v1/organizations/cost_report")!
-            components.queryItems = [URLQueryItem(name: "starting_at", value: iso(monthStart(now))), URLQueryItem(name: "ending_at", value: iso(now)), URLQueryItem(name: "bucket_width", value: "1d")]
+            var utc = Calendar(identifier: .gregorian)
+            utc.timeZone = TimeZone(secondsFromGMT: 0)!
+            let start = utc.dateInterval(of: .month, for: now)?.start ?? now
+            components.queryItems = [URLQueryItem(name: "starting_at", value: iso(start)), URLQueryItem(name: "ending_at", value: iso(now)), URLQueryItem(name: "bucket_width", value: "1d"), URLQueryItem(name: "limit", value: "31")]
             var request = URLRequest(url: components.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
             request.setValue(token, forHTTPHeaderField: "x-api-key")
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             switch await environment.fetch(request) {
             case .success(let data):
-                if let cost = ProviderUsageParser.summedCost(data) { status.monthCostUSD = cost; status.error = nil; return true }
+                if let cost = ProviderUsageParser.anthropicCostUSD(data) { status.monthCostUSD = cost; status.error = nil; return true }
+                status.error = "Claude Console returned an incomplete cost report."
             case .failure(let error):
-                if status.error == nil { status.error = status.tokens.isEmpty && status.windows.isEmpty ? error.message : error.message + " Showing local logs." }
+                status.error = "Claude Console cost report: " + error.message
             }
             return false
         }
-        if token.hasPrefix("sk-ant-api") {
-            status.source = "Claude login"
-            status.error = "This Claude login is an API organization, so Claude does not report a remaining plan window."
-            return false
-        }
         if token.hasPrefix("sk-ant-") && !token.hasPrefix("sk-ant-oat") {
-            if status.error == nil && status.tokens.isEmpty && status.windows.isEmpty { status.error = "A regular API key cannot report remaining quota. Save an admin key or sign in to Claude Code." }
+            status.error = status.source == "Claude login"
+                ? "This Claude login is an API organization, so Claude does not report a remaining plan window."
+                : "Use a Claude Console Admin API key for organization spend, or connect Claude on the web for subscription usage."
             return false
         }
         var request = authorized(URL(string: "https://api.anthropic.com/api/oauth/usage")!, bearer: token)
@@ -645,6 +731,7 @@ public enum ProviderUsageService {
         case .success(let data):
             let remote = ProviderUsageParser.anthropicUsage(data)
             if !remote.isEmpty { status.windows = remote; status.error = nil; return true }
+            status.error = "This Claude login didn’t report any subscription limits."
         case .failure(let error):
             status.error = status.windows.isEmpty && status.tokens.isEmpty ? error.message : error.message + " Showing local logs."
         }

@@ -49,6 +49,8 @@ enum QuickMenuSection: String, CaseIterable, Identifiable {
     @Published var providers: [ProviderStatus] = []
     @Published var providerSettings = ProviderSettings()
     @Published var providerBusy = false
+    @Published private(set) var claudeWebEnabled = UserDefaults.standard.bool(forKey: ClaudeWebSession.enabledKey)
+    @Published private(set) var claudeWebDisconnecting = false
     @Published var hubShowsProviders = false
     @Published var hubShowsMoney = false
     @Published var ledgerEntries: [LedgerEntry] = []
@@ -78,6 +80,7 @@ enum QuickMenuSection: String, CaseIterable, Identifiable {
     }
     private var providerTimer: Timer?
     private var providerGeneration = 0
+    private let claudeWeb = ClaudeWebSession()
     private let service = SamplingService()
     private var processIndex: [ProcessIdentity: ProcessUsage] = [:]
     private(set) var sortedApps: [AppUsage] = []
@@ -150,6 +153,10 @@ enum QuickMenuSection: String, CaseIterable, Identifiable {
             providerSettings = decoded
         }
         guard monitoringEnabled else { return }
+        claudeWeb.onUsagePage = { [weak self] in
+            guard let self, !self.providerBusy else { return }
+            self.refreshProviders()
+        }
         let center = NSWorkspace.shared.notificationCenter
         observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.sleeping = true; self?.suspend() } })
         observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.sleeping = false; self?.schedule(); self?.scheduleProviders() } })
@@ -424,20 +431,38 @@ enum QuickMenuSection: String, CaseIterable, Identifiable {
     func refreshProviders(interactive: Bool = false) {
         guard monitoringEnabled else { return }
         if providers.isEmpty {
-            providers = [ProviderStatus.checking("cursor", "Cursor"), ProviderStatus.checking("anthropic", "Anthropic"), ProviderStatus.checking("openai", "OpenAI")]
+            providers = [.checking("cursor", "Cursor"), .checking("anthropic", "Claude"), .checking("openai", "OpenAI"), .checking("antigravity", "Gemini (Antigravity)")]
         }
         providerGeneration += 1
         let generation = providerGeneration
         let settings = providerSettings
+        let claudeWeb = claudeWeb
         providerBusy = true
         Task.detached { [weak self] in
-            let statuses = await ProviderUsageService.collect(settings: settings, cursorInteractive: interactive)
+            let statuses = await ProviderUsageService.collect(settings: settings, cursorInteractive: interactive, claudeWeb: { await claudeWeb.usage() })
             await MainActor.run { [weak self] in
                 guard let self, generation == self.providerGeneration else { return }
                 self.providers = statuses
                 self.providerBusy = false
                 if self.selectedProvider == nil { self.selectedProvider = statuses.first?.id }
             }
+        }
+    }
+    func openClaudeWeb() {
+        guard !claudeWebDisconnecting else { return }
+        claudeWebEnabled = true
+        UserDefaults.standard.set(true, forKey: ClaudeWebSession.enabledKey)
+        claudeWeb.open()
+    }
+    func disconnectClaudeWeb() {
+        guard claudeWebEnabled else { return }
+        claudeWebEnabled = false
+        claudeWebDisconnecting = true
+        UserDefaults.standard.removeObject(forKey: ClaudeWebSession.enabledKey)
+        Task {
+            await claudeWeb.disconnect()
+            claudeWebDisconnecting = false
+            refreshProviders()
         }
     }
     func scheduleProviders() {
