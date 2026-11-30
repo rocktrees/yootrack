@@ -238,7 +238,7 @@ struct ProviderDetail: View {
     private var provider: ProviderStatus? { model.providers.first { $0.id == model.selectedProvider } ?? model.providers.first }
     private var needsCursorConnection: Bool {
         guard let provider, provider.id == "cursor" else { return false }
-        return provider.error == CursorAuth.lockedMessage || provider.error == CursorAuth.unreadableMessage
+        return provider.error == CursorAuth.lockedMessage || provider.error == CursorAuth.unreadableMessage || provider.source == "Saved token"
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -249,9 +249,10 @@ struct ProviderDetail: View {
                         Text((provider.plan.map { $0 + " · " } ?? "") + provider.source).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(model.providerBusy ? "Refreshing…" : needsCursorConnection ? "Connect Cursor" : "Refresh") {
-                        model.refreshProviders(connectCursor: needsCursorConnection)
-                    }.disabled(model.providerBusy)
+                    if needsCursorConnection {
+                        Button("Connect Cursor") { model.refreshProviders(connectCursor: true) }.disabled(model.providerBusy)
+                    }
+                    Button(model.providerBusy ? "Refreshing…" : "Refresh") { model.refreshProviders() }.disabled(model.providerBusy)
                 }
                 if let error = provider.error { Text(error).font(.callout).foregroundStyle(.orange).textSelection(.enabled) }
                 if let cost = provider.monthCostUSD, !provider.windows.contains(where: { $0.id == "budget" }) {
