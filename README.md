@@ -10,7 +10,7 @@ YooTrack is an opinionated tracking app for macOS that brings useful information
 
 - **Live activity and history:** See app and process activity, processor energy, and battery estimates. [How power and history work →](doc/power-and-history.md)
 - **Process details:** Inspect available launch context and request an on-device summary on supported Macs. [About process details →](doc/power-and-history.md#process-details-and-summaries)
-- **AI usage:** See available Cursor, Claude, and OpenAI/Codex usage windows and reset times, or track a manual allowance. [How AI usage is tracked →](doc/ai-usage.md)
+- **AI usage:** See available Cursor, Claude, OpenAI/Codex, and Gemini (Antigravity) usage windows and reset times, or track a manual allowance. [How AI usage is tracked →](doc/ai-usage.md)
 - **Money:** Enter spending, budgets, and holdings locally, with optional Plaid sync and Jev categorization. [How money tracking works →](doc/money.md)
 
 ## Get started

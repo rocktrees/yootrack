@@ -19,6 +19,9 @@ enum ProviderDisplay {
     static func remaining(_ provider: ProviderStatus) -> String {
         if let window = provider.headline { return left(window) }
         if provider.source == "Checking…" { return "…" }
+        if let cost = provider.monthCostUSD { return String(format: "$%.2f this month", cost) }
+        if !provider.tokens.isEmpty { return "Local tokens" }
+        if provider.id == "antigravity" { return "Unavailable" }
         return "Set up"
     }
     static func used(_ window: QuotaWindow) -> String {
@@ -245,7 +248,11 @@ struct ProviderDetail: View {
                     Button(model.providerBusy ? "Refreshing…" : "Refresh") { model.refreshProviders(interactive: true) }.disabled(model.providerBusy)
                 }
                 if let error = provider.error { Text(error).font(.callout).foregroundStyle(.orange).textSelection(.enabled) }
-                if provider.windows.isEmpty { Text("No remaining-usage window yet.").foregroundStyle(.secondary) }
+                if let cost = provider.monthCostUSD, !provider.windows.contains(where: { $0.id == "budget" }) {
+                    Text(String(format: "$%.2f spent this month", cost)).foregroundStyle(.secondary)
+                } else if provider.windows.isEmpty {
+                    Text("No remaining-usage window yet.").foregroundStyle(.secondary)
+                }
                 ForEach(provider.windows) { window in windowCard(window) }
                 if provider.id == "cursor" { CursorWeeklyUsageView() }
                 if !provider.tokens.isEmpty { tokens(provider) }
@@ -256,7 +263,7 @@ struct ProviderDetail: View {
                 Text("Updated " + provider.updatedAt.formatted(date: .omitted, time: .standard)).font(.caption2).foregroundStyle(.secondary)
             } else {
                 Text("AI usage").font(.title.bold())
-                Text("Cursor, Anthropic, and OpenAI will appear here after the first check.").foregroundStyle(.secondary)
+                Text("Providers will appear after the first check.").foregroundStyle(.secondary)
             }
         }.onAppear { loadDraft() }.onChange(of: model.selectedProvider) { _, _ in loadDraft() }
     }
@@ -296,12 +303,29 @@ struct ProviderDetail: View {
                     Button("Save") { saveManual(provider) }
                     Button("Remove", role: .destructive) { model.removeAllowance(provider.id) }
                 }
+            } else if provider.id == "antigravity" {
+                Text("YooTrack reads quota from the running Antigravity app on this Mac.").font(.caption).foregroundStyle(.secondary)
+                if provider.windows.isEmpty, let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity") {
+                    Button("Open Antigravity") { NSWorkspace.shared.open(appURL) }
+                }
             } else {
-                SecureField(provider.source == "Saved token" || provider.source == "API key" ? "Key saved — enter a replacement" : "Optional key override", text: $draft.secret)
+                if provider.id == "anthropic" {
+                    HStack {
+                        Button(model.claudeWebEnabled ? "Open Claude" : "Connect Claude on the web") { model.openClaudeWeb() }
+                            .disabled(model.claudeWebDisconnecting)
+                        if model.claudeWebEnabled {
+                            Button("Disconnect web session") { model.disconnectClaudeWeb() }
+                        }
+                    }
+                    Text("Sign in to see your Claude subscription limits. An optional Claude Console Admin API key tracks organization spend.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                let saved = provider.hasSavedCredential || provider.source == "Saved token" || provider.source == "API key"
+                SecureField(saved ? "Enter a replacement key" : (provider.id == "anthropic" ? "Optional Claude Console Admin API key" : "Optional key override"), text: $draft.secret)
                     .textFieldStyle(.roundedBorder).accessibilityIdentifier("provider.secret")
                 HStack {
                     Button("Save key") { model.updateProviderSecret(provider.id, draft.secret); draft.secret = "" }.disabled(draft.secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if provider.source == "Saved token" || provider.source == "API key" {
+                    if saved {
                         Button("Remove saved key", role: .destructive) { model.updateProviderSecret(provider.id, nil) }
                     }
                 }
@@ -309,7 +333,11 @@ struct ProviderDetail: View {
                     TextField("Monthly budget USD", text: $draft.budgetText).textFieldStyle(.roundedBorder).accessibilityIdentifier("provider.budget")
                     Button("Save budget") { model.updateBudget(id: provider.id, amount: ProviderDisplay.amount(draft.budgetText)) }
                 }
-                Text("Cursor is read from the app session already on this Mac. Refresh asks once to read Cursor Safe Storage when that session is encrypted; the decrypted session is not stored. In-house is Auto and Composer. 3rd party is API models. Codex uses the ChatGPT login in its auth file. A saved key is only a fallback and stays in Keychain.").font(.caption).foregroundStyle(.secondary)
+                if provider.id == "cursor" {
+                    Text("YooTrack reads your Cursor session on this Mac. Refresh can ask for Cursor Safe Storage access. In-house covers Auto and Composer. Third-party covers API models.").font(.caption).foregroundStyle(.secondary)
+                } else if provider.id == "openai" {
+                    Text("YooTrack reads the ChatGPT login used by Codex. A saved key stays in Keychain.").font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
     }

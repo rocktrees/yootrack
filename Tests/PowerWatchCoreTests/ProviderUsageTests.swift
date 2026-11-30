@@ -242,6 +242,66 @@ final class ProviderUsageTests: XCTestCase {
         XCTAssertEqual(anthropic.error, "This Claude login is an API organization, so Claude does not report a remaining plan window.")
     }
 
+    func testAntigravityReportsSeparateQuotaPoolsAndKeepsZeroRemaining() async throws {
+        let quota = Data("""
+        {"response":{"groups":[
+            {"displayName":"Gemini Models","buckets":[
+                {"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.75,"resetTime":"2026-11-07T16:10:06Z"},
+                {"bucketId":"gemini-5h","window":"5h","remainingFraction":0}
+            ]},
+            {"displayName":"Claude and GPT models","buckets":[
+                {"bucketId":"3p-5h","window":"5h","remainingFraction":1},
+                {"bucketId":"missing-value","window":"weekly"}
+            ]}
+        ]}}
+        """.utf8)
+        let environment = ProviderEnvironment(now: { self.now }, home: URL(fileURLWithPath: "/tmp"), secret: { _ in nil },
+            read: { _ in nil }, fetch: { _ in .failure(ProviderFetchError(status: 0, message: "unexpected")) },
+            files: { _ in [] }, antigravityUsage: { _ in .success(quota) })
+        let statuses = await ProviderUsageService.collect(settings: ProviderSettings(), environment: environment)
+        let status = try XCTUnwrap(statuses.first { $0.id == "antigravity" })
+        XCTAssertNil(status.error)
+        XCTAssertEqual(status.windows.map(\.label), ["Gemini · Weekly", "Gemini · 5-hour", "Claude / GPT · 5-hour"])
+        XCTAssertEqual(status.windows.map(\.percentRemaining), [75, 0, 100])
+        XCTAssertEqual(status.windows.first?.resetAt, ProviderUsageParser.dateValue("2026-11-07T16:10:06Z"))
+        XCTAssertNil(status.windows.last?.resetAt)
+    }
+
+    func testClaudeWebReportsSubscriptionPercentWithoutClaudeCode() async throws {
+        let data = Data(#"{"five_hour":{"utilization":1,"resets_at":"2026-11-30T22:00:00Z"},"seven_day":{"utilization":32}}"#.utf8)
+        let staleProfile = Data(#"{"oauthAccount":{"billingType":"prepaid"}}"#.utf8)
+        let environment = ProviderEnvironment(now: { self.now }, home: URL(fileURLWithPath: "/tmp"), secret: { _ in nil },
+            read: { $0.lastPathComponent == ".claude.json" ? staleProfile : nil },
+            fetch: { _ in .failure(ProviderFetchError(status: 0, message: "unexpected")) }, files: { _ in [] })
+        let disconnected = await ProviderUsageService.collect(settings: ProviderSettings(), environment: environment)
+        let unconnected = try XCTUnwrap(disconnected.first { $0.id == "anthropic" })
+        XCTAssertEqual(unconnected.source, "Not connected")
+        XCTAssertNil(unconnected.plan)
+        XCTAssertEqual(unconnected.error, "Connect your Claude account to see subscription usage.")
+
+        let connected = await ProviderUsageService.collect(settings: ProviderSettings(), environment: environment, claudeWeb: { .success(data) })
+        let status = try XCTUnwrap(connected.first { $0.id == "anthropic" })
+        XCTAssertEqual(status.source, "Claude web")
+        XCTAssertNil(status.error)
+        XCTAssertEqual(status.windows.map(\.percentRemaining), [99, 68])
+        XCTAssertEqual(status.windows.first?.resetAt, ProviderUsageParser.dateValue("2026-11-30T22:00:00Z"))
+    }
+
+    func testClaudeAdminCostIsReportedInDollarsWithoutClaudeCode() async throws {
+        let environment = ProviderEnvironment(now: { self.now }, home: URL(fileURLWithPath: "/tmp"),
+            secret: { $0 == "anthropic" ? "sk-ant-admin-test" : nil }, read: { _ in nil }, fetch: { request in
+                XCTAssertEqual(request.value(forHTTPHeaderField: "x-api-key"), "sk-ant-admin-test")
+                XCTAssertEqual(request.url?.path, "/v1/organizations/cost_report")
+                XCTAssertTrue(request.url?.query?.contains("limit=31") == true)
+                return .success(Data(#"{"data":[{"results":[{"amount":"150.5","currency":"USD"},{"amount":"224.5","currency":"USD"}]}],"has_more":false}"#.utf8))
+            }, files: { _ in [] })
+        let statuses = await ProviderUsageService.collect(settings: ProviderSettings(monthlyBudgetUSD: ["anthropic": 5]), environment: environment)
+        let status = try XCTUnwrap(statuses.first { $0.id == "anthropic" })
+        XCTAssertNil(status.error)
+        XCTAssertEqual(status.monthCostUSD, 3.75)
+        XCTAssertEqual(status.windows.first?.remaining, 1.25)
+    }
+
     private static let encryptedCursorSession = "cursor-safe-storage:v1:djEwWYhmSnp1q+qiTrBMIfHTGiaocfNxVB1uHnqJLpROHUtimC2iaVnbVtbJlMfkmoqNuWjN/bB4ymeZW2jGbmFTTw=="
 
     private func cursorHome(token: String) throws -> URL {
