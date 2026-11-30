@@ -107,7 +107,7 @@ final class ProviderUsageTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let database = try database(in: folder, name: "plain.db", value: "plain-token")
         let calls = CursorPasswordCalls()
-        let session = CursorAuth.session(database: database, interactive: false, password: { _ in calls.count += 1; return .unavailable })
+        let session = CursorAuth.session(database: database, interactive: false, cache: .init(), password: { calls.count += 1; return .unavailable })
         XCTAssertEqual(session.token, "plain-token")
         XCTAssertNil(session.error)
         XCTAssertEqual(calls.count, 0)
@@ -118,14 +118,34 @@ final class ProviderUsageTests: XCTestCase {
         let home = try cursorHome(token: Self.encryptedCursorSession)
         defer { try? FileManager.default.removeItem(at: home) }
         let seen = CursorAuthorization()
+        let keychainReads = CursorPasswordCalls()
         let environment = ProviderEnvironment(now: { self.now }, home: home, secret: { _ in nil }, read: { _ in nil }, fetch: { request in
             if request.url?.path.contains("GetCurrentPeriodUsage") == true {
                 seen.value = request.value(forHTTPHeaderField: "Authorization")
                 return .success(Data(#"{"planUsage":{"autoPercentUsed":40,"apiPercentUsed":50}}"#.utf8))
             }
             if request.url?.path.contains("GetPlanInfo") == true { return .success(Data(#"{"planInfo":{"planName":"Pro"}}"#.utf8)) }
+            if request.url?.path == "/api/dashboard/get-filtered-usage-events" {
+                return .success(Data(#"{"usageEventsDisplay":[],"totalUsageEventsCount":0}"#.utf8))
+            }
             return .failure(ProviderFetchError(status: 500, message: "unexpected"))
-        }, files: { _ in [] }, cursorPassword: { _ in .password("test-password") })
+        }, files: { _ in [] }, cursorPassword: {
+            keychainReads.count += 1
+            return .password("test-password")
+        })
+        let start = CursorUsageHistory.weekStart(now)
+        let beforeConnecting = await ProviderUsageService.collect(settings: ProviderSettings(), environment: environment)
+        XCTAssertEqual(beforeConnecting.first { $0.id == "cursor" }?.error, CursorAuth.lockedMessage)
+        do {
+            _ = try await CursorUsageHistory.load(start: start, end: now, environment: environment)
+            XCTFail("An unconnected Cursor session should report that it’s locked.")
+        } catch let error as ProviderFetchError {
+            XCTAssertEqual(error.message, CursorAuth.lockedMessage)
+        }
+        XCTAssertEqual(keychainReads.count, 0)
+        XCTAssertNil(seen.value)
+
+        _ = await ProviderUsageService.collect(settings: ProviderSettings(), environment: environment, cursorInteractive: true)
         let statuses = await ProviderUsageService.collect(settings: ProviderSettings(), environment: environment)
         let cursor = try XCTUnwrap(statuses.first { $0.id == "cursor" })
         XCTAssertEqual(seen.value, "Bearer \(jwt)")
@@ -133,6 +153,9 @@ final class ProviderUsageTests: XCTestCase {
         XCTAssertNil(cursor.error)
         XCTAssertEqual(cursor.source, "Cursor login")
         XCTAssertEqual(cursor.windows.first { $0.id == "auto" }?.remaining, 60)
+        let events = try await CursorUsageHistory.load(start: start, end: now, environment: environment)
+        XCTAssertTrue(events.isEmpty)
+        XCTAssertEqual(keychainReads.count, 1)
     }
 
     func testLockedOrMissingCursorKeychainIsNotSent() async throws {
@@ -140,12 +163,12 @@ final class ProviderUsageTests: XCTestCase {
         let missingHome = try cursorHome(token: Self.encryptedCursorSession)
         defer { try? FileManager.default.removeItem(at: lockedHome); try? FileManager.default.removeItem(at: missingHome) }
         let lockedCalls = CursorPasswordCalls()
-        let locked = await cursorStatus(home: lockedHome, password: { _ in lockedCalls.count += 1; return .interactionRequired }, requests: lockedCalls)
+        let locked = await cursorStatus(home: lockedHome, password: { lockedCalls.count += 1; return .interactionRequired }, requests: lockedCalls)
         XCTAssertEqual(locked.error, CursorAuth.lockedMessage)
         XCTAssertEqual(lockedCalls.count, 1)
         XCTAssertTrue(lockedCalls.requests.isEmpty)
         let missingCalls = CursorPasswordCalls()
-        let missing = await cursorStatus(home: missingHome, password: { _ in missingCalls.count += 1; return .unavailable }, requests: missingCalls)
+        let missing = await cursorStatus(home: missingHome, password: { missingCalls.count += 1; return .unavailable }, requests: missingCalls)
         XCTAssertEqual(missing.error, CursorAuth.unreadableMessage)
         XCTAssertTrue(missingCalls.requests.isEmpty)
     }
@@ -312,12 +335,12 @@ final class ProviderUsageTests: XCTestCase {
         return home
     }
 
-    private func cursorStatus(home: URL, password: @escaping @Sendable (Bool) -> CursorKeychainResult, requests: CursorPasswordCalls) async -> ProviderStatus {
+    private func cursorStatus(home: URL, password: @escaping @Sendable () -> CursorKeychainResult, requests: CursorPasswordCalls) async -> ProviderStatus {
         let environment = ProviderEnvironment(now: { self.now }, home: home, secret: { _ in nil }, read: { _ in nil }, fetch: { request in
             requests.requests.append(request.value(forHTTPHeaderField: "Authorization") ?? "")
             return .failure(ProviderFetchError(status: 500, message: "should not send"))
         }, files: { _ in [] }, cursorPassword: password)
-        let statuses = await ProviderUsageService.collect(settings: ProviderSettings(), environment: environment)
+        let statuses = await ProviderUsageService.collect(settings: ProviderSettings(), environment: environment, cursorInteractive: true)
         return statuses.first { $0.id == "cursor" }!
     }
 

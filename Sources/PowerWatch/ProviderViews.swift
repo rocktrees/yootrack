@@ -144,7 +144,7 @@ struct ProviderMenuSection: View {
                             if provider.id == "cursor" {
                                 Button(cursorExpanded ? "Hide weekly usage" : "Show weekly usage") { cursorExpanded.toggle() }
                                     .font(.caption).accessibilityIdentifier("menu.cursor.weekly.toggle")
-                                if cursorExpanded { CursorWeeklyUsageView() }
+                                if cursorExpanded { CursorWeeklyUsageView(sessionAvailable: provider.source == "Cursor login") }
                             }
                             Divider()
                         }
@@ -236,6 +236,10 @@ struct ProviderDetail: View {
     @ObservedObject var model: AppModel
     @Binding var draft: ProviderDetailDraft
     private var provider: ProviderStatus? { model.providers.first { $0.id == model.selectedProvider } ?? model.providers.first }
+    private var needsCursorConnection: Bool {
+        guard let provider, provider.id == "cursor" else { return false }
+        return provider.error == CursorAuth.lockedMessage || provider.error == CursorAuth.unreadableMessage
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             if let provider {
@@ -245,7 +249,9 @@ struct ProviderDetail: View {
                         Text((provider.plan.map { $0 + " · " } ?? "") + provider.source).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(model.providerBusy ? "Refreshing…" : "Refresh") { model.refreshProviders(interactive: true) }.disabled(model.providerBusy)
+                    Button(model.providerBusy ? "Refreshing…" : needsCursorConnection ? "Connect Cursor" : "Refresh") {
+                        model.refreshProviders(connectCursor: needsCursorConnection)
+                    }.disabled(model.providerBusy)
                 }
                 if let error = provider.error { Text(error).font(.callout).foregroundStyle(.orange).textSelection(.enabled) }
                 if let cost = provider.monthCostUSD, !provider.windows.contains(where: { $0.id == "budget" }) {
@@ -254,7 +260,7 @@ struct ProviderDetail: View {
                     Text("No remaining-usage window yet.").foregroundStyle(.secondary)
                 }
                 ForEach(provider.windows) { window in windowCard(window) }
-                if provider.id == "cursor" { CursorWeeklyUsageView() }
+                if provider.id == "cursor" { CursorWeeklyUsageView(sessionAvailable: provider.source == "Cursor login") }
                 if !provider.tokens.isEmpty { tokens(provider) }
                 if let budget = provider.budgetUSD, provider.monthCostUSD == nil, !provider.id.hasPrefix("manual:") {
                     Text(String(format: "Monthly budget $%.2f is saved. Dollar spend appears when the provider returns it.", budget)).font(.caption).foregroundStyle(.secondary)
@@ -334,7 +340,7 @@ struct ProviderDetail: View {
                     Button("Save budget") { model.updateBudget(id: provider.id, amount: ProviderDisplay.amount(draft.budgetText)) }
                 }
                 if provider.id == "cursor" {
-                    Text("YooTrack reads your Cursor session on this Mac. Refresh can ask for Cursor Safe Storage access. In-house covers Auto and Composer. Third-party covers API models.").font(.caption).foregroundStyle(.secondary)
+                    Text("Connect Cursor may ask for Cursor Safe Storage access. In-house covers Auto and Composer. Third-party covers API models.").font(.caption).foregroundStyle(.secondary)
                 } else if provider.id == "openai" {
                     Text("YooTrack reads the ChatGPT login used by Codex. A saved key stays in Keychain.").font(.caption).foregroundStyle(.secondary)
                 }
@@ -370,6 +376,7 @@ private struct CursorChartRow: Identifiable {
 }
 
 struct CursorWeeklyUsageView: View {
+    let sessionAvailable: Bool
     @State private var week = CursorUsageHistory.weekStart(Date())
     @State private var metric = "Tokens"
     @State private var events: [CursorUsageEvent] = []
@@ -379,6 +386,10 @@ struct CursorWeeklyUsageView: View {
     @State private var hoverLocation: CGPoint = .zero
     private let calendar = Calendar.current
     private let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    private struct LoadKey: Equatable {
+        let week: Date
+        let sessionAvailable: Bool
+    }
     private var end: Date { calendar.date(byAdding: .day, value: 7, to: week) ?? week }
     private var rows: [CursorChartRow] {
         var values: [Int: [String: Double]] = [:]
@@ -468,10 +479,10 @@ struct CursorWeeklyUsageView: View {
                 if metric == "Cost" { Text("Cursor event cost; included usage may not be an extra charge.").font(.caption2).foregroundStyle(.secondary) }
             }
         }.padding(8).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
-        .task(id: week) {
+        .task(id: LoadKey(week: week, sessionAvailable: sessionAvailable)) {
             loading = true; error = nil; events = []; hoveredRow = nil
             do {
-                let result = try await CursorUsageHistory.load(start: week, end: end, interactive: true)
+                let result = try await CursorUsageHistory.load(start: week, end: end)
                 guard !Task.isCancelled else { return }
                 events = result
             } catch {

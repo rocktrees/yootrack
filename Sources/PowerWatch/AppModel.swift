@@ -428,7 +428,7 @@ enum QuickMenuSection: String, CaseIterable, Identifiable {
         hubShowsMoney = false
         openDetails()
     }
-    func refreshProviders(interactive: Bool = false) {
+    func refreshProviders(connectCursor: Bool = false) {
         guard monitoringEnabled else { return }
         if providers.isEmpty {
             providers = [.checking("cursor", "Cursor"), .checking("anthropic", "Claude"), .checking("openai", "OpenAI"), .checking("antigravity", "Gemini (Antigravity)")]
@@ -439,7 +439,7 @@ enum QuickMenuSection: String, CaseIterable, Identifiable {
         let claudeWeb = claudeWeb
         providerBusy = true
         Task.detached { [weak self] in
-            let statuses = await ProviderUsageService.collect(settings: settings, cursorInteractive: interactive, claudeWeb: { await claudeWeb.usage() })
+            let statuses = await ProviderUsageService.collect(settings: settings, cursorInteractive: connectCursor, claudeWeb: { await claudeWeb.usage() })
             await MainActor.run { [weak self] in
                 guard let self, generation == self.providerGeneration else { return }
                 self.providers = statuses

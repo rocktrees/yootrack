@@ -1,6 +1,5 @@
 import CommonCrypto
 import Foundation
-import LocalAuthentication
 import SQLite3
 import Security
 
@@ -125,9 +124,10 @@ public struct ProviderEnvironment: Sendable {
     public var fetch: @Sendable (URLRequest) async -> Result<Data, ProviderFetchError>
     public var files: @Sendable (URL) -> [ProviderLogFile]
     public var antigravityUsage: @Sendable (URL) async -> Result<Data, ProviderFetchError>
-    /// Password for Cursor Safe Storage. The Bool is true when a prompt is allowed.
-    public var cursorPassword: @Sendable (Bool) -> CursorKeychainResult
-    public init(now: @escaping @Sendable () -> Date, home: URL, secret: @escaping @Sendable (String) -> String?, read: @escaping @Sendable (URL) -> Data?, fetch: @escaping @Sendable (URLRequest) async -> Result<Data, ProviderFetchError>, files: @escaping @Sendable (URL) -> [ProviderLogFile], cursorPassword: @escaping @Sendable (Bool) -> CursorKeychainResult = { _ in .unavailable }, antigravityUsage: @escaping @Sendable (URL) async -> Result<Data, ProviderFetchError> = { _ in .failure(ProviderFetchError(status: 0, message: "Open Antigravity and sign in to see its quota here.")) }) {
+    /// Reads Cursor Safe Storage after an explicit request to connect.
+    public var cursorPassword: @Sendable () -> CursorKeychainResult
+    private let cursorSessionCache = CursorAuth.SessionCache()
+    public init(now: @escaping @Sendable () -> Date, home: URL, secret: @escaping @Sendable (String) -> String?, read: @escaping @Sendable (URL) -> Data?, fetch: @escaping @Sendable (URLRequest) async -> Result<Data, ProviderFetchError>, files: @escaping @Sendable (URL) -> [ProviderLogFile], cursorPassword: @escaping @Sendable () -> CursorKeychainResult = { .unavailable }, antigravityUsage: @escaping @Sendable (URL) async -> Result<Data, ProviderFetchError> = { _ in .failure(ProviderFetchError(status: 0, message: "Open Antigravity and sign in to see its quota here.")) }) {
         self.now = now; self.home = home; self.secret = secret; self.read = read; self.fetch = fetch; self.files = files; self.cursorPassword = cursorPassword
         self.antigravityUsage = antigravityUsage
     }
@@ -148,9 +148,14 @@ public struct ProviderEnvironment: Sendable {
             } catch { return .failure(ProviderFetchError(status: -1, message: "Could not reach the provider.")) }
         },
         files: { ProviderUsageService.logs(under: $0) },
-        cursorPassword: { CursorAuth.safeStoragePassword(interactive: $0) },
+        cursorPassword: { CursorAuth.safeStoragePassword() },
         antigravityUsage: { await AntigravityUsage.load(home: $0) }
     )
+
+    func cursorSession(interactive: Bool) -> (token: String?, error: String?) {
+        let database = home.appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+        return CursorAuth.session(database: database, interactive: interactive, cache: cursorSessionCache, password: cursorPassword)
+    }
 }
 
 enum LocalKeychain {
@@ -185,8 +190,21 @@ public struct KeychainSecretStore: Sendable {
 
 public enum CursorAuth {
     public static let encryptedPrefix = "cursor-safe-storage:v1:"
-    public static let lockedMessage = "Cursor encrypts this session. Choose Refresh and allow YooTrack to read Cursor Safe Storage."
+    public static let lockedMessage = "Choose Connect Cursor in Cursor’s AI Usage details to unlock this session."
     public static let unreadableMessage = "Cursor's encrypted session could not be read."
+
+    final class SessionCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var session: (encrypted: String, token: String)?
+
+        func token(for encrypted: String) -> String? {
+            lock.withLock { session?.encrypted == encrypted ? session?.token : nil }
+        }
+
+        func remember(_ token: String, for encrypted: String) {
+            lock.withLock { session = (encrypted, token) }
+        }
+    }
 
     /// Stored `cursorAuth/accessToken`, without decryption. A saved YooTrack token wins at the call site.
     public static func accessToken(database: URL) -> String? {
@@ -207,13 +225,17 @@ public enum CursorAuth {
         return token.isEmpty ? nil : token
     }
 
-    /// Plain sessions skip Keychain. Encrypted sessions decrypt and are not stored.
-    public static func session(database: URL, interactive: Bool, password: @Sendable (Bool) -> CursorKeychainResult) -> (token: String?, error: String?) {
+    /// Cache only the decrypted session in memory and match it to the current ciphertext.
+    static func session(database: URL, interactive: Bool, cache: SessionCache, password: @Sendable () -> CursorKeychainResult) -> (token: String?, error: String?) {
         guard let stored = accessToken(database: database) else { return (nil, nil) }
         guard stored.hasPrefix(encryptedPrefix) else { return (stored, nil) }
-        switch password(interactive) {
+        if let token = cache.token(for: stored) { return (token, nil) }
+        // Legacy login keychain items can present a system dialog even with LAContext interaction disabled.
+        guard interactive else { return (nil, lockedMessage) }
+        switch password() {
         case .password(let secret):
             guard let token = decrypt(stored, password: secret) else { return (nil, unreadableMessage) }
+            cache.remember(token, for: stored)
             return (token, nil)
         case .interactionRequired:
             return (nil, lockedMessage)
@@ -222,13 +244,8 @@ public enum CursorAuth {
         }
     }
 
-    static func safeStoragePassword(interactive: Bool) -> CursorKeychainResult {
-        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "Cursor Safe Storage", kSecAttrAccount as String: "Cursor Key", kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-        if !interactive {
-            let context = LAContext()
-            context.interactionNotAllowed = true
-            query[kSecUseAuthenticationContext as String] = context
-        }
+    static func safeStoragePassword() -> CursorKeychainResult {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "Cursor Safe Storage", kSecAttrAccount as String: "Cursor Key", kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecSuccess {
@@ -694,7 +711,7 @@ public enum ProviderUsageService {
             guard let token = cleaned(token), seen.insert(token).inserted else { return }
             logins.append((token, source))
         }
-        let session = CursorAuth.session(database: environment.home.appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb"), interactive: interactive, password: environment.cursorPassword)
+        let session = environment.cursorSession(interactive: interactive)
         add(session.token, "Cursor login")
         add(environment.secret("cursor"), "Saved token")
         return (logins, session.error)
@@ -836,8 +853,8 @@ public enum CursorUsageHistory {
         return (events, count)
     }
 
-    public static func load(start: Date, end: Date, environment: ProviderEnvironment = .live, interactive: Bool = true) async throws -> [CursorUsageEvent] {
-        let session = CursorAuth.session(database: environment.home.appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb"), interactive: interactive, password: environment.cursorPassword)
+    public static func load(start: Date, end: Date, environment: ProviderEnvironment = .live) async throws -> [CursorUsageEvent] {
+        let session = environment.cursorSession(interactive: false)
         guard let token = session.token else {
             throw ProviderFetchError(status: 0, message: session.error ?? "Sign in to Cursor on this Mac to see usage history.")
         }
