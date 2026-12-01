@@ -14,11 +14,13 @@ The local logs can contain sensitive information. YooTrack reads them to extract
 
 ## Cursor
 
-YooTrack attempts to read the Cursor session token from Cursor’s local `state.vscdb` database. When Cursor encrypts the token, open **AI Usage → Cursor → Connect Cursor** to let YooTrack read the existing **Cursor Safe Storage** Keychain item. YooTrack keeps the decrypted session in memory until it quits. Startup, refresh, and the weekly chart work without prompting for this item. The token requests the current-period usage and plan information from Cursor’s service. If the main response does not contain readable usage windows, it tries a legacy usage endpoint. An optional token saved in YooTrack’s Keychain service is used as a fallback.
+Choose **AI Usage → Cursor → Connect Cursor on the web** and sign in to Cursor. YooTrack uses a separate WebKit session to read the signed-in Cursor dashboard. **Disconnect Cursor web session** clears that browser session. The dashboard endpoints are internal and can change.
 
-The menu’s **Show weekly usage** control loads Cursor dashboard usage events for the selected Sunday–Saturday week. Bars group tokens (input, output, cache read, and cache write) or event cost by model; hover over a bar segment to see its model and value. The same view is available in Cursor’s detail page. Event cost is not necessarily an extra charge beyond the subscription. Missing values are flagged as incomplete. This uses an undocumented Cursor dashboard endpoint that may change, and sends the existing Cursor session to cursor.com only when the chart is opened or the week changes.
+You can also choose **Use Cursor app session** to unlock a Cursor session encrypted in the local `state.vscdb` database. macOS may ask for access to **Cursor Safe Storage**. YooTrack keeps the decrypted session in memory until it quits. Startup, Refresh, and the weekly chart work without prompting for this item. An optional token saved in YooTrack’s Keychain service is used as a fallback for the local connection.
 
-When Cursor reports the relevant fields, YooTrack shows separate **In-house** and **3rd party** windows, plus reset and spend-limit information where available. The names and values reflect the data Cursor returns; they are not a measurement of each individual request.
+The menu’s **Show weekly usage** control loads Cursor dashboard usage events for the selected Sunday–Saturday week. Bars group tokens (input, output, cache read, and cache write) or event cost by model. Hover over a bar segment to see its model and value. The same view is available in Cursor’s detail page. Included usage may show zero billed cost. Missing values are flagged as incomplete.
+
+When Cursor reports the relevant fields, YooTrack shows **In-house** and **3rd party** windows for legacy plans or a **Weekly** window for an X subscription, plus reset and spend-limit information where available.
 
 ## Claude
 

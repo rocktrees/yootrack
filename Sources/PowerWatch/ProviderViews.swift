@@ -144,7 +144,7 @@ struct ProviderMenuSection: View {
                             if provider.id == "cursor" {
                                 Button(cursorExpanded ? "Hide weekly usage" : "Show weekly usage") { cursorExpanded.toggle() }
                                     .font(.caption).accessibilityIdentifier("menu.cursor.weekly.toggle")
-                                if cursorExpanded { CursorWeeklyUsageView(sessionAvailable: provider.source == "Cursor login") }
+                                if cursorExpanded { CursorWeeklyUsageView(model: model, source: provider.source) }
                             }
                             Divider()
                         }
@@ -236,9 +236,9 @@ struct ProviderDetail: View {
     @ObservedObject var model: AppModel
     @Binding var draft: ProviderDetailDraft
     private var provider: ProviderStatus? { model.providers.first { $0.id == model.selectedProvider } ?? model.providers.first }
-    private var needsCursorConnection: Bool {
+    private var canConnectCursorAppSession: Bool {
         guard let provider, provider.id == "cursor" else { return false }
-        return provider.error == CursorAuth.lockedMessage || provider.error == CursorAuth.unreadableMessage || provider.source == "Saved token"
+        return !model.cursorWebEnabled && (provider.error == CursorAuth.lockedMessage || provider.error == CursorAuth.unreadableMessage || provider.source == "Saved token")
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -249,8 +249,10 @@ struct ProviderDetail: View {
                         Text((provider.plan.map { $0 + " · " } ?? "") + provider.source).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if needsCursorConnection {
-                        Button("Connect Cursor") { model.refreshProviders(connectCursor: true) }.disabled(model.providerBusy)
+                    if provider.id == "cursor", provider.source != "Cursor login" || model.cursorWebEnabled {
+                        Button(model.cursorWebEnabled ? "Open Cursor dashboard" : "Connect Cursor on the web") { model.openCursorWeb() }
+                            .disabled(model.cursorWebDisconnecting)
+                            .accessibilityIdentifier("provider.cursor.web.connect")
                     }
                     Button(model.providerBusy ? "Refreshing…" : "Refresh") { model.refreshProviders() }.disabled(model.providerBusy)
                 }
@@ -261,7 +263,7 @@ struct ProviderDetail: View {
                     Text("No remaining-usage window yet.").foregroundStyle(.secondary)
                 }
                 ForEach(provider.windows) { window in windowCard(window) }
-                if provider.id == "cursor" { CursorWeeklyUsageView(sessionAvailable: provider.source == "Cursor login") }
+                if provider.id == "cursor" { CursorWeeklyUsageView(model: model, source: provider.source) }
                 if !provider.tokens.isEmpty { tokens(provider) }
                 if let budget = provider.budgetUSD, provider.monthCostUSD == nil, !provider.id.hasPrefix("manual:") {
                     Text(String(format: "Monthly budget $%.2f is saved. Dollar spend appears when the provider returns it.", budget)).font(.caption).foregroundStyle(.secondary)
@@ -316,6 +318,15 @@ struct ProviderDetail: View {
                     Button("Open Antigravity") { NSWorkspace.shared.open(appURL) }
                 }
             } else {
+                if provider.id == "cursor" {
+                    if model.cursorWebEnabled {
+                        Button("Disconnect Cursor web session") { model.disconnectCursorWeb() }
+                    } else if canConnectCursorAppSession {
+                        Button("Use Cursor app session") { model.refreshProviders(connectCursor: true) }.disabled(model.providerBusy)
+                        Text("Using the app session can prompt for Cursor Safe Storage. The web sign-in uses a separate browser session.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 if provider.id == "anthropic" {
                     HStack {
                         Button(model.claudeWebEnabled ? "Open Claude" : "Connect Claude on the web") { model.openClaudeWeb() }
@@ -341,7 +352,7 @@ struct ProviderDetail: View {
                     Button("Save budget") { model.updateBudget(id: provider.id, amount: ProviderDisplay.amount(draft.budgetText)) }
                 }
                 if provider.id == "cursor" {
-                    Text("Connect Cursor may ask for Cursor Safe Storage access. In-house covers Auto and Composer. Third-party covers API models.").font(.caption).foregroundStyle(.secondary)
+                    Text("In-house covers Cursor models. Third-party covers other models on plans with a separate allowance.").font(.caption).foregroundStyle(.secondary)
                 } else if provider.id == "openai" {
                     Text("YooTrack reads the ChatGPT login used by Codex. A saved key stays in Keychain.").font(.caption).foregroundStyle(.secondary)
                 }
@@ -377,7 +388,8 @@ private struct CursorChartRow: Identifiable {
 }
 
 struct CursorWeeklyUsageView: View {
-    let sessionAvailable: Bool
+    @ObservedObject var model: AppModel
+    let source: String
     @State private var week = CursorUsageHistory.weekStart(Date())
     @State private var metric = "Tokens"
     @State private var events: [CursorUsageEvent] = []
@@ -389,7 +401,8 @@ struct CursorWeeklyUsageView: View {
     private let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
     private struct LoadKey: Equatable {
         let week: Date
-        let sessionAvailable: Bool
+        let source: String
+        let webEnabled: Bool
     }
     private var end: Date { calendar.date(byAdding: .day, value: 7, to: week) ?? week }
     private var rows: [CursorChartRow] {
@@ -480,10 +493,10 @@ struct CursorWeeklyUsageView: View {
                 if metric == "Cost" { Text("Cursor event cost; included usage may not be an extra charge.").font(.caption2).foregroundStyle(.secondary) }
             }
         }.padding(8).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
-        .task(id: LoadKey(week: week, sessionAvailable: sessionAvailable)) {
+        .task(id: LoadKey(week: week, source: source, webEnabled: model.cursorWebEnabled)) {
             loading = true; error = nil; events = []; hoveredRow = nil
             do {
-                let result = try await CursorUsageHistory.load(start: week, end: end)
+                let result = try await model.cursorWeeklyUsage(from: week, to: end)
                 guard !Task.isCancelled else { return }
                 events = result
             } catch {

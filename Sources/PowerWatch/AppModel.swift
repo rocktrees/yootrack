@@ -49,8 +49,10 @@ enum QuickMenuSection: String, CaseIterable, Identifiable {
     @Published var providers: [ProviderStatus] = []
     @Published var providerSettings = ProviderSettings()
     @Published var providerBusy = false
-    @Published private(set) var claudeWebEnabled = UserDefaults.standard.bool(forKey: ClaudeWebSession.enabledKey)
+    @Published private(set) var claudeWebEnabled = UserDefaults.standard.bool(forKey: ProviderWebSession.Provider.claude.enabledKey)
     @Published private(set) var claudeWebDisconnecting = false
+    @Published private(set) var cursorWebEnabled = UserDefaults.standard.bool(forKey: ProviderWebSession.Provider.cursor.enabledKey)
+    @Published private(set) var cursorWebDisconnecting = false
     @Published var hubShowsProviders = false
     @Published var hubShowsMoney = false
     @Published var ledgerEntries: [LedgerEntry] = []
@@ -80,7 +82,9 @@ enum QuickMenuSection: String, CaseIterable, Identifiable {
     }
     private var providerTimer: Timer?
     private var providerGeneration = 0
-    private let claudeWeb = ClaudeWebSession()
+    private var pendingWebRefresh = false
+    private let claudeWeb = ProviderWebSession(.claude)
+    private let cursorWeb = ProviderWebSession(.cursor)
     private let service = SamplingService()
     private var processIndex: [ProcessIdentity: ProcessUsage] = [:]
     private(set) var sortedApps: [AppUsage] = []
@@ -153,10 +157,13 @@ enum QuickMenuSection: String, CaseIterable, Identifiable {
             providerSettings = decoded
         }
         guard monitoringEnabled else { return }
-        claudeWeb.onUsagePage = { [weak self] in
-            guard let self, !self.providerBusy else { return }
-            self.refreshProviders()
+        let refreshWebUsage: () -> Void = { [weak self] in
+            guard let self else { return }
+            if self.providerBusy { self.pendingWebRefresh = true }
+            else { self.refreshProviders() }
         }
+        claudeWeb.onUsagePage = refreshWebUsage
+        cursorWeb.onUsagePage = refreshWebUsage
         let center = NSWorkspace.shared.notificationCenter
         observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.sleeping = true; self?.suspend() } })
         observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.sleeping = false; self?.schedule(); self?.scheduleProviders() } })
@@ -437,33 +444,64 @@ enum QuickMenuSection: String, CaseIterable, Identifiable {
         let generation = providerGeneration
         let settings = providerSettings
         let claudeWeb = claudeWeb
+        let cursorFetch = cursorDashboardFetch
         providerBusy = true
         Task.detached { [weak self] in
-            let statuses = await ProviderUsageService.collect(settings: settings, cursorInteractive: connectCursor, claudeWeb: { await claudeWeb.usage() })
+            let statuses = await ProviderUsageService.collect(settings: settings, cursorInteractive: connectCursor,
+                                                               cursorWeb: cursorFetch, claudeWeb: { await claudeWeb.claudeUsage() })
             await MainActor.run { [weak self] in
                 guard let self, generation == self.providerGeneration else { return }
                 self.providers = statuses
                 self.providerBusy = false
                 if self.selectedProvider == nil { self.selectedProvider = statuses.first?.id }
+                if self.pendingWebRefresh {
+                    self.pendingWebRefresh = false
+                    self.refreshProviders()
+                }
             }
         }
     }
     func openClaudeWeb() {
         guard !claudeWebDisconnecting else { return }
         claudeWebEnabled = true
-        UserDefaults.standard.set(true, forKey: ClaudeWebSession.enabledKey)
+        UserDefaults.standard.set(true, forKey: ProviderWebSession.Provider.claude.enabledKey)
         claudeWeb.open()
     }
     func disconnectClaudeWeb() {
         guard claudeWebEnabled else { return }
         claudeWebEnabled = false
         claudeWebDisconnecting = true
-        UserDefaults.standard.removeObject(forKey: ClaudeWebSession.enabledKey)
+        UserDefaults.standard.removeObject(forKey: ProviderWebSession.Provider.claude.enabledKey)
         Task {
             await claudeWeb.disconnect()
             claudeWebDisconnecting = false
             refreshProviders()
         }
+    }
+    func openCursorWeb() {
+        guard !cursorWebDisconnecting else { return }
+        cursorWebEnabled = true
+        UserDefaults.standard.set(true, forKey: ProviderWebSession.Provider.cursor.enabledKey)
+        cursorWeb.open()
+    }
+    func disconnectCursorWeb() {
+        guard cursorWebEnabled else { return }
+        cursorWebEnabled = false
+        cursorWebDisconnecting = true
+        UserDefaults.standard.removeObject(forKey: ProviderWebSession.Provider.cursor.enabledKey)
+        Task {
+            await cursorWeb.disconnect()
+            cursorWebDisconnecting = false
+            refreshProviders()
+        }
+    }
+    private var cursorDashboardFetch: CursorDashboardFetch? {
+        guard cursorWebEnabled else { return nil }
+        let session = cursorWeb
+        return { await session.cursorUsage($0) }
+    }
+    func cursorWeeklyUsage(from start: Date, to end: Date) async throws -> [CursorUsageEvent] {
+        try await CursorUsageHistory.load(start: start, end: end, webFetch: cursorDashboardFetch)
     }
     func scheduleProviders() {
         providerTimer?.invalidate(); providerTimer = nil

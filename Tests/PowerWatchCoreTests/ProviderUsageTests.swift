@@ -125,6 +125,9 @@ final class ProviderUsageTests: XCTestCase {
                 return .success(Data(#"{"planUsage":{"autoPercentUsed":40,"apiPercentUsed":50}}"#.utf8))
             }
             if request.url?.path.contains("GetPlanInfo") == true { return .success(Data(#"{"planInfo":{"planName":"Pro"}}"#.utf8)) }
+            if request.url?.path == "/api/dashboard/v2/query-billing-items" {
+                return .failure(ProviderFetchError(status: 404, message: "legacy dashboard"))
+            }
             if request.url?.path == "/api/dashboard/get-filtered-usage-events" {
                 return .success(Data(#"{"usageEventsDisplay":[],"totalUsageEventsCount":0}"#.utf8))
             }
@@ -156,6 +159,71 @@ final class ProviderUsageTests: XCTestCase {
         let events = try await CursorUsageHistory.load(start: start, end: now, environment: environment)
         XCTAssertTrue(events.isEmpty)
         XCTAssertEqual(keychainReads.count, 1)
+    }
+
+    func testCursorWebUsesUnifiedQuotaWithoutReadingKeychain() async throws {
+        let keychainReads = CursorPasswordCalls()
+        let home = try cursorHome(token: Self.encryptedCursorSession)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let environment = ProviderEnvironment(now: { self.now }, home: home, secret: { account in
+            if account == "cursor" { XCTFail("Browser usage must not read the saved Cursor token.") }
+            return nil
+        }, read: { _ in nil }, fetch: { _ in
+            XCTFail("Cursor web usage must use the dashboard transport.")
+            return .failure(ProviderFetchError(status: 0, message: "unexpected"))
+        }, files: { _ in [] }, cursorPassword: {
+            keychainReads.count += 1
+            return .unavailable
+        })
+        let statuses = await ProviderUsageService.collect(settings: ProviderSettings(), environment: environment, cursorWeb: { request in
+            XCTAssertEqual(request.url?.host, "cursor.com")
+            XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+            switch request.url?.path {
+            case "/api/dashboard/get-current-period-usage":
+                return .success(Data(#"{"planUsage":{"autoPercentUsed":40,"apiPercentUsed":50},"spendLimitUsage":{"individualLimit":5000,"individualRemaining":4500}}"#.utf8))
+            case "/api/dashboard/get-plan-info":
+                return .success(Data(#"{"planInfo":{"planName":"Team"}}"#.utf8))
+            case "/api/dashboard/get-sand-usage-status":
+                return .success(Data(#"{"isUnified":true,"cursorPlanName":"Premium","usagePercent":22.5,"nextResetTimestampUtc":"2026-11-30T22:00:00Z"}"#.utf8))
+            default:
+                XCTFail("Unexpected dashboard request.")
+                return .failure(ProviderFetchError(status: 500, message: "unexpected"))
+            }
+        })
+        let cursor = try XCTUnwrap(statuses.first { $0.id == "cursor" })
+        XCTAssertEqual(cursor.source, "Cursor web")
+        XCTAssertEqual(cursor.plan, "Premium")
+        XCTAssertEqual(cursor.windows.map(\.id), ["weekly", "spend"])
+        XCTAssertEqual(cursor.windows.first?.percentRemaining, 77.5)
+        XCTAssertEqual(cursor.windows.first?.resetAt, ProviderUsageParser.dateValue("2026-11-30T22:00:00Z"))
+        XCTAssertEqual(keychainReads.count, 0)
+    }
+
+    func testCursorWebHistoryFollowsBillingPagesAndIgnoresCredits() async throws {
+        let start = try XCTUnwrap(ProviderUsageParser.dateValue("2026-11-29T00:00:00Z"))
+        let end = try XCTUnwrap(ProviderUsageParser.dateValue("2026-12-06T00:00:00Z"))
+        let events = try await CursorUsageHistory.load(start: start, end: end, webFetch: { request in
+            XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+            XCTAssertEqual(request.url?.path, "/api/dashboard/v2/query-billing-items")
+            let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+            XCTAssertEqual(query.first { $0.name == "scope" }?.value, "user")
+            if query.first(where: { $0.name == "cursor" })?.value == "next+token/=" {
+                XCTAssertTrue(request.url?.absoluteString.contains("next%2Btoken") == true)
+                return .success(Data(#"{"data":[{"eventTime":"2026-12-01T02:14:00Z","displayExtras":{"model":"composer"},"usage":{"prompt-text-tokens":"10","completion-text-tokens":"12","cached-prompt-text-tokens":"20"},"pricing":{"currency":"USD","contracted":"1.25"}}]}"#.utf8))
+            }
+            return .success(Data(#"{"data":[{"eventTime":"2026-12-01T02:10:00Z","displayExtras":{"model":"composer"},"totalTokens":"350","pricing":{"currency":"USD","contracted":"0"}},{"eventTime":"2026-12-01T01:30:00Z","displayExtras":{"displayLabel":"Top-up"}}],"pagination":{"nextCursor":"next+token/="}}"#.utf8))
+        })
+        XCTAssertEqual(events.map(\.tokens), [350, 42])
+        XCTAssertEqual(events.map(\.costUSD), [0, 1.25])
+        XCTAssertEqual(events.map(\.model), ["composer", "composer"])
+    }
+
+    func testCursorUsageSummaryDecodesLegacyWebPools() {
+        let data = Data(#"{"membershipType":"pro","individualUsage":{"plan":{"autoPercentUsed":0,"apiPercentUsed":22},"onDemand":{"enabled":true,"limit":5000,"used":1000}}}"#.utf8)
+        let windows = ProviderUsageParser.cursorDashboard(data)
+        XCTAssertEqual(windows.map(\.id), ["auto", "api", "spend"])
+        XCTAssertEqual(windows.map(\.remaining), [100, 78, 40])
+        XCTAssertEqual(ProviderUsageParser.cursorPlanName(data), "pro")
     }
 
     func testLockedOrMissingCursorKeychainIsNotSent() async throws {
@@ -202,7 +270,7 @@ final class ProviderUsageTests: XCTestCase {
         XCTAssertEqual(openai.windows.first { $0.id == "primary" }?.percentRemaining, 60)
         let manual = try XCTUnwrap(statuses.first { $0.id == "manual:1" })
         XCTAssertEqual(manual.windows.first?.remaining, 40)
-        XCTAssertEqual(statuses.first { $0.id == "cursor" }?.error, "Sign in to Cursor on this Mac. The app and agent CLI share that login.")
+        XCTAssertEqual(statuses.first { $0.id == "cursor" }?.error, "Sign in to Cursor on the web to connect usage.")
     }
 
     func testDashboardAndCodexParsersReadOAuthQuotas() throws {

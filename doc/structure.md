@@ -15,7 +15,7 @@ YooTrack is one Swift package. The Xcode project is generated from the same sour
 
 ## Provider usage
 
-`Sources/PowerWatchCore/ProviderUsage.swift` combines Cursor, Claude, OpenAI, Antigravity, and manual allowances in one `ProviderStatus` list. Cursor's token comes from `state.vscdb`. Connecting Cursor decrypts the session with Cursor Safe Storage and keeps it in memory for the current launch. `autoPercentUsed` and `apiPercentUsed` are the in-house and third-party limits. Codex uses `~/.codex/auth.json`. Antigravity supplies quota through its local daemon, and Claude web uses a separate WebKit session.
+`Sources/PowerWatchCore/ProviderUsage.swift` combines Cursor, Claude, OpenAI, Antigravity, and manual allowances in one `ProviderStatus` list. Cursor and Claude web connections use separate WebKit sessions. The optional desktop Cursor connection decrypts the session with Cursor Safe Storage and keeps it in memory for the current launch. Codex uses `~/.codex/auth.json`, and Antigravity supplies quota through its local daemon.
 
 `Sources/PowerWatch/AppModel.swift` polls that list about every 60 seconds while a window is open and every 5 minutes in the background. Battery sampling stays on its own timer.
 

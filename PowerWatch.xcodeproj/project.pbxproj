@@ -17,7 +17,7 @@ C7EFAC6CF364589B50E47019={isa=PBXFileReference; path="Sources/PowerWatchCore/Pro
 E2F0E7A1B72D67B973D1A030={isa=PBXFileReference; path="Sources/PowerWatchCore/ProviderUsage.swift"; sourceTree=SOURCE_ROOT; lastKnownFileType=sourcecode.swift;};
 A83C48227301DD4DF302B836={isa=PBXFileReference; path="Sources/PowerWatchCore/RoleSummary.swift"; sourceTree=SOURCE_ROOT; lastKnownFileType=sourcecode.swift;};
 3DD3758A63FD8CEA7941E1D5={isa=PBXFileReference; path="Sources/PowerWatch/AppModel.swift"; sourceTree=SOURCE_ROOT; lastKnownFileType=sourcecode.swift;};
-A2873D37976A41AF891F9638={isa=PBXFileReference; path="Sources/PowerWatch/ClaudeWebSession.swift"; sourceTree=SOURCE_ROOT; lastKnownFileType=sourcecode.swift;};
+A2873D37976A41AF891F9638={isa=PBXFileReference; path="Sources/PowerWatch/ProviderWebSession.swift"; sourceTree=SOURCE_ROOT; lastKnownFileType=sourcecode.swift;};
 87B539BD123976A7BF0A1F9A={isa=PBXFileReference; path="Sources/PowerWatch/DetailsWindowController.swift"; sourceTree=SOURCE_ROOT; lastKnownFileType=sourcecode.swift;};
 7BCB89FEDF9F2508CE4D9748={isa=PBXFileReference; path="Sources/PowerWatch/LocalSummaries.swift"; sourceTree=SOURCE_ROOT; lastKnownFileType=sourcecode.swift;};
 DE0AB1D8F1EBF77FCD9BFCE4={isa=PBXFileReference; path="Sources/PowerWatch/MoneyViews.swift"; sourceTree=SOURCE_ROOT; lastKnownFileType=sourcecode.swift;};
