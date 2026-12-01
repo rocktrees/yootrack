@@ -767,7 +767,7 @@ struct Preferences: View {
                     HStack { Text(provider.name); Spacer(); Text(provider.source).foregroundStyle(.secondary) }
                 }
                 Button("Open AI Usage") { model.focusProvider(nil) }
-                Button(model.providerBusy ? "Refreshing…" : "Refresh now") { model.refreshProviders(interactive: true) }.disabled(model.providerBusy)
+                Button(model.providerBusy ? "Refreshing…" : "Refresh now") { model.refreshProviders() }.disabled(model.providerBusy)
             }
             Section("Money") {
                 Text("Spending and holdings stay in a private ledger on this Mac. Plaid credentials and access tokens stay in Keychain. The Budget section of the menu shows monthly spending and limits when opened.").font(.caption).foregroundStyle(.secondary)

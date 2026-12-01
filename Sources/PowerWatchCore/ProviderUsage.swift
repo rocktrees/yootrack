@@ -1,6 +1,5 @@
 import CommonCrypto
 import Foundation
-import LocalAuthentication
 import SQLite3
 import Security
 
@@ -111,6 +110,8 @@ public struct ProviderFetchError: Error, Sendable {
     public init(status: Int, message: String) { self.status = status; self.message = message }
 }
 
+public typealias CursorDashboardFetch = @Sendable (URLRequest) async -> Result<Data, ProviderFetchError>
+
 public enum CursorKeychainResult: Sendable, Equatable {
     case password(String)
     case interactionRequired
@@ -125,9 +126,10 @@ public struct ProviderEnvironment: Sendable {
     public var fetch: @Sendable (URLRequest) async -> Result<Data, ProviderFetchError>
     public var files: @Sendable (URL) -> [ProviderLogFile]
     public var antigravityUsage: @Sendable (URL) async -> Result<Data, ProviderFetchError>
-    /// Password for Cursor Safe Storage. The Bool is true when a prompt is allowed.
-    public var cursorPassword: @Sendable (Bool) -> CursorKeychainResult
-    public init(now: @escaping @Sendable () -> Date, home: URL, secret: @escaping @Sendable (String) -> String?, read: @escaping @Sendable (URL) -> Data?, fetch: @escaping @Sendable (URLRequest) async -> Result<Data, ProviderFetchError>, files: @escaping @Sendable (URL) -> [ProviderLogFile], cursorPassword: @escaping @Sendable (Bool) -> CursorKeychainResult = { _ in .unavailable }, antigravityUsage: @escaping @Sendable (URL) async -> Result<Data, ProviderFetchError> = { _ in .failure(ProviderFetchError(status: 0, message: "Open Antigravity and sign in to see its quota here.")) }) {
+    /// Reads Cursor Safe Storage after an explicit request to connect.
+    public var cursorPassword: @Sendable () -> CursorKeychainResult
+    private let cursorSessionCache = CursorAuth.SessionCache()
+    public init(now: @escaping @Sendable () -> Date, home: URL, secret: @escaping @Sendable (String) -> String?, read: @escaping @Sendable (URL) -> Data?, fetch: @escaping @Sendable (URLRequest) async -> Result<Data, ProviderFetchError>, files: @escaping @Sendable (URL) -> [ProviderLogFile], cursorPassword: @escaping @Sendable () -> CursorKeychainResult = { .unavailable }, antigravityUsage: @escaping @Sendable (URL) async -> Result<Data, ProviderFetchError> = { _ in .failure(ProviderFetchError(status: 0, message: "Open Antigravity and sign in to see its quota here.")) }) {
         self.now = now; self.home = home; self.secret = secret; self.read = read; self.fetch = fetch; self.files = files; self.cursorPassword = cursorPassword
         self.antigravityUsage = antigravityUsage
     }
@@ -148,9 +150,14 @@ public struct ProviderEnvironment: Sendable {
             } catch { return .failure(ProviderFetchError(status: -1, message: "Could not reach the provider.")) }
         },
         files: { ProviderUsageService.logs(under: $0) },
-        cursorPassword: { CursorAuth.safeStoragePassword(interactive: $0) },
+        cursorPassword: { CursorAuth.safeStoragePassword() },
         antigravityUsage: { await AntigravityUsage.load(home: $0) }
     )
+
+    func cursorSession(interactive: Bool) -> (token: String?, error: String?) {
+        let database = home.appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+        return CursorAuth.session(database: database, interactive: interactive, cache: cursorSessionCache, password: cursorPassword)
+    }
 }
 
 enum LocalKeychain {
@@ -185,8 +192,21 @@ public struct KeychainSecretStore: Sendable {
 
 public enum CursorAuth {
     public static let encryptedPrefix = "cursor-safe-storage:v1:"
-    public static let lockedMessage = "Cursor encrypts this session. Choose Refresh and allow YooTrack to read Cursor Safe Storage."
+    public static let lockedMessage = "Sign in to Cursor on the web, or connect using the Cursor app session."
     public static let unreadableMessage = "Cursor's encrypted session could not be read."
+
+    final class SessionCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var session: (encrypted: String, token: String)?
+
+        func token(for encrypted: String) -> String? {
+            lock.withLock { session?.encrypted == encrypted ? session?.token : nil }
+        }
+
+        func remember(_ token: String, for encrypted: String) {
+            lock.withLock { session = (encrypted, token) }
+        }
+    }
 
     /// Stored `cursorAuth/accessToken`, without decryption. A saved YooTrack token wins at the call site.
     public static func accessToken(database: URL) -> String? {
@@ -207,13 +227,17 @@ public enum CursorAuth {
         return token.isEmpty ? nil : token
     }
 
-    /// Plain sessions skip Keychain. Encrypted sessions decrypt and are not stored.
-    public static func session(database: URL, interactive: Bool, password: @Sendable (Bool) -> CursorKeychainResult) -> (token: String?, error: String?) {
+    /// Cache only the decrypted session in memory and match it to the current ciphertext.
+    static func session(database: URL, interactive: Bool, cache: SessionCache, password: @Sendable () -> CursorKeychainResult) -> (token: String?, error: String?) {
         guard let stored = accessToken(database: database) else { return (nil, nil) }
         guard stored.hasPrefix(encryptedPrefix) else { return (stored, nil) }
-        switch password(interactive) {
+        if let token = cache.token(for: stored) { return (token, nil) }
+        // Legacy login keychain items can present a system dialog even with LAContext interaction disabled.
+        guard interactive else { return (nil, lockedMessage) }
+        switch password() {
         case .password(let secret):
             guard let token = decrypt(stored, password: secret) else { return (nil, unreadableMessage) }
+            cache.remember(token, for: stored)
             return (token, nil)
         case .interactionRequired:
             return (nil, lockedMessage)
@@ -222,13 +246,8 @@ public enum CursorAuth {
         }
     }
 
-    static func safeStoragePassword(interactive: Bool) -> CursorKeychainResult {
-        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "Cursor Safe Storage", kSecAttrAccount as String: "Cursor Key", kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-        if !interactive {
-            let context = LAContext()
-            context.interactionNotAllowed = true
-            query[kSecUseAuthenticationContext as String] = context
-        }
+    static func safeStoragePassword() -> CursorKeychainResult {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "Cursor Safe Storage", kSecAttrAccount as String: "Cursor Key", kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecSuccess {
@@ -328,21 +347,43 @@ public enum ProviderUsageParser {
         guard let root = jsonObject(data) else { return [] }
         let cycle = dateValue(root["billingCycleEnd"])
         var windows: [QuotaWindow] = []
-        if let plan = dictionary(root["planUsage"]) {
+        let individual = dictionary(root["individualUsage"])
+        if let plan = dictionary(root["planUsage"]) ?? dictionary(individual?["plan"]) {
             for (id, label, key) in [("auto", "In-house", "autoPercentUsed"), ("api", "3rd party", "apiPercentUsed")] {
-                if let used = number(plan[key]) { windows.append(QuotaWindow(id: id, label: label, used: used, limit: 100, unit: "%", resetAt: cycle)) }
+                if let used = number(plan[key]), used.isFinite, used >= 0 {
+                    windows.append(QuotaWindow(id: id, label: label, used: used, limit: 100, unit: "%", resetAt: cycle))
+                }
             }
         }
         if let spend = dictionary(root["spendLimitUsage"]), let limit = number(spend["individualLimit"]), limit > 0 {
             let remaining = number(spend["individualRemaining"]) ?? 0
             windows.append(QuotaWindow(id: "spend", label: "Spend limit", used: max(0, limit - remaining) / 100, limit: limit / 100, unit: "USD", resetAt: cycle))
+        } else if let spend = dictionary(individual?["onDemand"]), spend["enabled"] as? Bool == true,
+                  let limit = number(spend["limit"]), limit.isFinite, limit > 0,
+                  let used = number(spend["used"]), used.isFinite, used >= 0 {
+            windows.append(QuotaWindow(id: "spend", label: "Spend limit", used: used / 100, limit: limit / 100, unit: "USD", resetAt: cycle))
         }
         return windows
     }
 
     public static func cursorPlanName(_ data: Data) -> String? {
-        guard let name = dictionary(dictionary(jsonObject(data))?["planInfo"])?["planName"] as? String, !name.isEmpty else { return nil }
+        guard let root = jsonObject(data),
+              let name = (dictionary(root["planInfo"])?["planName"] ?? root["membershipType"]) as? String,
+              !name.isEmpty else { return nil }
         return name
+    }
+
+    static func cursorUnifiedQuota(_ data: Data) -> (plan: String?, window: QuotaWindow?)? {
+        guard let root = jsonObject(data), root["isUnified"] as? Bool == true else { return nil }
+        let plan = root["cursorPlanName"] as? String
+        let window: QuotaWindow?
+        if let used = number(root["usagePercent"]), used.isFinite, used >= 0,
+           root["hasNonZeroIncludedLimit"] as? Bool != false {
+            window = QuotaWindow(id: "weekly", label: "Weekly", used: used, limit: 100, unit: "%", resetAt: dateValue(root["nextResetTimestampUtc"]))
+        } else {
+            window = nil
+        }
+        return (plan, window)
     }
 
     /// ChatGPT OAuth quota used by Codex. `used_percent` is amount consumed.
@@ -516,8 +557,8 @@ public enum ProviderUsageParser {
 }
 
 public enum ProviderUsageService {
-    public static func collect(settings: ProviderSettings, environment: ProviderEnvironment = .live, cursorInteractive: Bool = false, claudeWeb: @Sendable () async -> Result<Data, ProviderFetchError>? = { nil }) async -> [ProviderStatus] {
-        async let cursor = cursor(settings, environment, interactive: cursorInteractive)
+    public static func collect(settings: ProviderSettings, environment: ProviderEnvironment = .live, cursorInteractive: Bool = false, cursorWeb: CursorDashboardFetch? = nil, claudeWeb: @Sendable () async -> Result<Data, ProviderFetchError>? = { nil }) async -> [ProviderStatus] {
+        async let cursor = cursor(settings, environment, interactive: cursorInteractive, webFetch: cursorWeb)
         async let anthropic = anthropic(settings, environment, webUsage: claudeWeb)
         async let openai = openai(settings, environment)
         async let antigravity = antigravity(environment)
@@ -557,11 +598,12 @@ public enum ProviderUsageService {
         }
     }
 
-    static func cursor(_ settings: ProviderSettings, _ environment: ProviderEnvironment, interactive: Bool) async -> ProviderStatus {
+    static func cursor(_ settings: ProviderSettings, _ environment: ProviderEnvironment, interactive: Bool, webFetch: CursorDashboardFetch?) async -> ProviderStatus {
         let now = environment.now()
+        if !interactive, let webFetch { return await cursorWeb(settings, now: now, fetch: webFetch) }
         let found = cursorLogins(environment, interactive: interactive)
         var status = base("cursor", "Cursor", source: found.logins.first?.source ?? "Not connected", budget: settings, now: now)
-        guard !found.logins.isEmpty else { status.error = found.failure ?? "Sign in to Cursor on this Mac. The app and agent CLI share that login."; return status }
+        guard !found.logins.isEmpty else { status.error = found.failure ?? "Sign in to Cursor on the web to connect usage."; return status }
         var lastError: String?
         for login in found.logins {
             status.source = login.source
@@ -590,6 +632,45 @@ public enum ProviderUsageService {
         }
         status.error = lastError
         return status
+    }
+
+    private static func cursorWeb(_ settings: ProviderSettings, now: Date, fetch: CursorDashboardFetch) async -> ProviderStatus {
+        async let period = fetch(cursorWebRequest("/api/dashboard/get-current-period-usage", post: true))
+        async let plan = fetch(cursorWebRequest("/api/dashboard/get-plan-info", post: true))
+        async let weekly = fetch(cursorWebRequest("/api/dashboard/get-sand-usage-status", post: true))
+        let (periodResult, planResult, weeklyResult) = await (period, plan, weekly)
+        var status = base("cursor", "Cursor", source: "Cursor web", budget: settings, now: now)
+        if case .success(let data) = planResult { status.plan = ProviderUsageParser.cursorPlanName(data) }
+        if case .success(let data) = periodResult { status.windows = ProviderUsageParser.cursorDashboard(data) }
+        if case .success(let data) = weeklyResult, let weeklyQuota = ProviderUsageParser.cursorUnifiedQuota(data) {
+            status.plan = weeklyQuota.plan ?? status.plan
+            status.windows = [weeklyQuota.window].compactMap { $0 } + status.windows.filter { $0.id == "spend" }
+        } else if status.rateWindows.allSatisfy({ $0.id == "spend" }),
+                  case .success(let data) = await fetch(cursorWebRequest("/api/usage-summary")) {
+            status.plan = status.plan ?? ProviderUsageParser.cursorPlanName(data)
+            let windows = ProviderUsageParser.cursorDashboard(data)
+            if !windows.isEmpty { status.windows = windows }
+            if windows.isEmpty && status.plan == nil { status.error = "Cursor’s dashboard returned no quota for this account." }
+            return status
+        }
+        if status.windows.isEmpty {
+            if case .failure(let error) = periodResult, error.status == 401 || error.status == 403 {
+                status.source = "Not connected"
+                status.error = error.message
+            } else {
+                status.error = "Cursor’s dashboard returned no quota for this account. Weekly usage may still be available."
+            }
+        }
+        return status
+    }
+
+    private static func cursorWebRequest(_ path: String, post: Bool = false) -> URLRequest {
+        var request = URLRequest(url: URL(string: "https://cursor.com" + path)!)
+        if post {
+            request.httpMethod = "POST"
+            request.httpBody = Data("{}".utf8)
+        }
+        return request
     }
 
     static func anthropic(_ settings: ProviderSettings, _ environment: ProviderEnvironment, webUsage: @Sendable () async -> Result<Data, ProviderFetchError>?) async -> ProviderStatus {
@@ -694,7 +775,7 @@ public enum ProviderUsageService {
             guard let token = cleaned(token), seen.insert(token).inserted else { return }
             logins.append((token, source))
         }
-        let session = CursorAuth.session(database: environment.home.appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb"), interactive: interactive, password: environment.cursorPassword)
+        let session = environment.cursorSession(interactive: interactive)
         add(session.token, "Cursor login")
         add(environment.secret("cursor"), "Saved token")
         return (logins, session.error)
@@ -836,8 +917,32 @@ public enum CursorUsageHistory {
         return (events, count)
     }
 
-    public static func load(start: Date, end: Date, environment: ProviderEnvironment = .live, interactive: Bool = true) async throws -> [CursorUsageEvent] {
-        let session = CursorAuth.session(database: environment.home.appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb"), interactive: interactive, password: environment.cursorPassword)
+    static func parseBillingPage(_ data: Data) throws -> (events: [CursorUsageEvent], next: String?) {
+        guard let root = ProviderUsageParser.jsonObject(data), let rows = root["data"] as? [[String: Any]] else {
+            throw ProviderFetchError(status: 0, message: "Cursor returned an unreadable billing history.")
+        }
+        let events = try rows.compactMap { row -> CursorUsageEvent? in
+            guard let model = ProviderUsageParser.dictionary(row["displayExtras"])?["model"] as? String,
+                  !model.isEmpty else { return nil } // Billing also contains entries such as credits.
+            guard let date = ProviderUsageParser.dateValue(row["eventTime"]) else {
+                throw ProviderFetchError(status: 0, message: "Cursor returned a billing event without a date.")
+            }
+            let usage = ProviderUsageParser.dictionary(row["usage"])
+            let meters = ["prompt-text-tokens", "completion-text-tokens", "cached-prompt-text-tokens", "cache-write-text-tokens"]
+            let values = meters.compactMap { ProviderUsageParser.number(usage?[$0]) }.filter { $0.isFinite && $0 >= 0 }
+            let total = ProviderUsageParser.number(row["totalTokens"]).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+            let tokens = total ?? (values.isEmpty ? nil : values.reduce(0, +))
+            let pricing = ProviderUsageParser.dictionary(row["pricing"])
+            let cost = (pricing?["currency"] as? String) == "USD" ? ProviderUsageParser.number(pricing?["contracted"]) : nil
+            return CursorUsageEvent(date: date, model: model, tokens: tokens, costUSD: cost.flatMap { $0.isFinite ? $0 : nil })
+        }
+        let next = (ProviderUsageParser.dictionary(root["pagination"])?["nextCursor"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return (events, next)
+    }
+
+    public static func load(start: Date, end: Date, environment: ProviderEnvironment = .live, webFetch: CursorDashboardFetch? = nil) async throws -> [CursorUsageEvent] {
+        if let webFetch { return try await loadDashboard(start: start, end: end, fetch: webFetch) }
+        let session = environment.cursorSession(interactive: false)
         guard let token = session.token else {
             throw ProviderFetchError(status: 0, message: session.error ?? "Sign in to Cursor on this Mac to see usage history.")
         }
@@ -849,21 +954,67 @@ public enum CursorUsageHistory {
               var subject = object["sub"] as? String else { throw ProviderFetchError(status: 0, message: "Cursor's session cannot open usage history.") }
         if subject.hasPrefix("auth0|") { subject = String(subject.dropFirst(6)) }
         guard let cookie = (subject + "::" + token).addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { throw ProviderFetchError(status: 0, message: "Cursor's session cannot open usage history.") }
+        return try await loadDashboard(start: start, end: end) { request in
+            var request = request
+            request.setValue("WorkosCursorSessionToken=" + cookie, forHTTPHeaderField: "Cookie")
+            return await environment.fetch(request)
+        }
+    }
+
+    private static func loadDashboard(start: Date, end: Date, fetch: CursorDashboardFetch) async throws -> [CursorUsageEvent] {
+        let events: [CursorUsageEvent]
+        do {
+            events = try await loadBilling(start: start, end: end, fetch: fetch)
+        } catch let error as ProviderFetchError where [0, 404, 405].contains(error.status) && !Task.isCancelled {
+            events = try await loadLegacy(start: start, end: end, fetch: fetch)
+        }
+        return events.filter { $0.date >= start && $0.date < end }
+    }
+
+    private static func loadBilling(start: Date, end: Date, fetch: CursorDashboardFetch) async throws -> [CursorUsageEvent] {
+        let date = ISO8601DateFormatter()
+        date.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let baseQuery = [
+            URLQueryItem(name: "scope", value: "user"),
+            URLQueryItem(name: "startTime", value: date.string(from: start)),
+            URLQueryItem(name: "endTime", value: date.string(from: end)),
+            URLQueryItem(name: "pageSize", value: "100")
+        ]
+        var all: [CursorUsageEvent] = []
+        var cursor: String?
+        var seen = Set<String>()
+        for _ in 0..<100 {
+            try Task.checkCancellation()
+            var url = URLComponents(string: "https://cursor.com/api/dashboard/v2/query-billing-items")!
+            url.queryItems = baseQuery + (cursor.map { [URLQueryItem(name: "cursor", value: $0)] } ?? [])
+            url.percentEncodedQuery = url.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            let page = try parseBillingPage(await fetch(URLRequest(url: url.url!)).get())
+            all.append(contentsOf: page.events)
+            guard let next = page.next else { return all }
+            guard seen.insert(next).inserted else {
+                throw ProviderFetchError(status: -1, message: "Cursor returned a repeated billing page.")
+            }
+            cursor = next
+        }
+        throw ProviderFetchError(status: -1, message: "This week has too many events to display completely.")
+    }
+
+    private static func loadLegacy(start: Date, end: Date, fetch: CursorDashboardFetch) async throws -> [CursorUsageEvent] {
         var all: [CursorUsageEvent] = []
         let pageSize = 100
         for page in 1...100 {
+            try Task.checkCancellation()
             var request = URLRequest(url: URL(string: "https://cursor.com/api/dashboard/get-filtered-usage-events")!)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("https://cursor.com", forHTTPHeaderField: "Origin")
-            request.setValue("WorkosCursorSessionToken=" + cookie, forHTTPHeaderField: "Cookie")
             request.httpBody = try JSONSerialization.data(withJSONObject: ["startDate": String(Int64(start.timeIntervalSince1970 * 1000)), "endDate": String(Int64(end.timeIntervalSince1970 * 1000) - 1), "page": page, "pageSize": pageSize])
-            switch await environment.fetch(request) {
+            switch await fetch(request) {
             case .failure(let error): throw error
             case .success(let data):
                 let result = try parsePage(data)
                 all.append(contentsOf: result.events)
-                if all.count >= result.count { return all.filter { $0.date >= start && $0.date < end } }
+                if all.count >= result.count { return all }
                 if result.events.isEmpty { throw ProviderFetchError(status: 0, message: "Cursor returned an incomplete usage history.") }
             }
         }
