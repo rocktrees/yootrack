@@ -17,7 +17,10 @@ import PowerWatchCore
         var signInHosts: Set<String> {
             switch self {
             case .claude: ["claude.ai", "accounts.google.com"]
-            case .cursor: ["cursor.com", "www.cursor.com", "authenticator.cursor.sh", "accounts.google.com", "github.com", "login.microsoftonline.com", "x.com", "twitter.com"]
+            case .cursor: [
+                "cursor.com", "www.cursor.com", "api.workos.com", "authenticate.cursor.sh", "authenticator.cursor.sh",
+                "accounts.google.com", "github.com", "login.microsoftonline.com", "x.com", "twitter.com"
+            ]
             }
         }
     }
@@ -132,6 +135,12 @@ import PowerWatchCore
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         window?.title = provider.name + " · " + (webView.url?.host ?? provider.usageURL.host ?? "")
+        window?.subtitle = ""
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        window?.subtitle = "Couldn’t load sign-in. Close this window and try again."
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -149,6 +158,8 @@ import PowerWatchCore
             decisionHandler(.cancel)
             if action.navigationType == .linkActivated, let url = action.request.url, url.scheme == "https" {
                 NSWorkspace.shared.open(url)
+            } else if action.request.url?.scheme == "https" {
+                window?.subtitle = "Sign-in redirected to an unexpected website."
             }
             return
         }
